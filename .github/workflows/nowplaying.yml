@@ -15,9 +15,6 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    # The Spotify secrets were added as *environment* secrets, so the job must
-    # opt into that environment to read them.
-    environment: github-pages
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,10 +25,6 @@ jobs:
           node-version: "20"
 
       - name: Fetch top track from Spotify
-        env:
-          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
-          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
-          SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
         run: node scripts/update-nowplaying.js
 
       - name: Commit and push if changed
