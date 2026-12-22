@@ -2,82 +2,60 @@
  * Reads the most recently added track from a public Spotify playlist ("featured")
  * and writes assets/nowplaying.json. Runs in CI via .github/workflows/nowplaying.yml.
  *
- * Note: this app's access to the /playlists/{id}/tracks sub-endpoint is restricted,
- * so we read the items embedded in the base /playlists/{id} response, which requires
- * a user-authorized token (hence the refresh token rather than client-credentials).
- *
- * Required env vars (provided as GitHub Actions secrets):
- *   SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, SPOTIFY_REFRESH_TOKEN
+ * This uses Spotify's public embed page and oEmbed endpoint, so it needs no login.
+ * (Web API refresh tokens expire 6 months after authorization, which broke this
+ * in December 2026.) The playlist must stay public and in its default order:
+ * new tracks are appended, so the last entry is the most recently added.
  */
 const fs = require('fs');
 const path = require('path');
 
-const CLIENT_ID = process.env.SPOTIFY_CLIENT_ID;
-const CLIENT_SECRET = process.env.SPOTIFY_CLIENT_SECRET;
-const REFRESH_TOKEN = process.env.SPOTIFY_REFRESH_TOKEN;
-
-const PLAYLIST_ID = '45cbFL3DElcsC7ATDxTKpJ';
+const PLAYLIST_ID = process.env.PLAYLIST_ID || '45cbFL3DElcsC7ATDxTKpJ';
 const OUT = path.join(__dirname, '..', 'assets', 'nowplaying.json');
+// The embed lists only the start of a long playlist, so past this size the last
+// entry may no longer be the newest track.
+const EMBED_LIMIT = 100;
 
-async function getAccessToken() {
-  const basic = Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString('base64');
-  const res = await fetch('https://accounts.spotify.com/api/token', {
-    method: 'POST',
-    headers: {
-      Authorization: `Basic ${basic}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: new URLSearchParams({
-      grant_type: 'refresh_token',
-      refresh_token: REFRESH_TOKEN,
-    }),
-  });
-  if (!res.ok) throw new Error(`Token request failed (${res.status}): ${await res.text()}`);
-  return (await res.json()).access_token;
-}
-
-function pickImage(images) {
-  if (!images || !images.length) return '';
-  const medium = images.find((i) => i.width === 300);
-  return (medium || images[0]).url || '';
+async function get(url, attempts = 3) {
+  for (let i = 1; ; i++) {
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok) throw new Error(`Request failed (${res.status}): ${url}`);
+      return await res.text();
+    } catch (err) {
+      if (i >= attempts) throw err;
+      console.warn(`${err.message}; retrying (${i})...`);
+      await new Promise((r) => setTimeout(r, 2000 * i));
+    }
+  }
 }
 
 async function main() {
-  if (!CLIENT_ID || !CLIENT_SECRET || !REFRESH_TOKEN) {
-    throw new Error('Missing SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET / SPOTIFY_REFRESH_TOKEN');
+  const html = await get(`https://open.spotify.com/embed/playlist/${PLAYLIST_ID}`);
+  const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+  const tracks = match && JSON.parse(match[1])?.props?.pageProps?.state?.data?.entity?.trackList;
+  if (!Array.isArray(tracks) || !tracks.length) {
+    throw new Error('No tracks in the embed page: playlist private or empty, or the page format changed.');
+  }
+  if (tracks.length >= EMBED_LIMIT) {
+    throw new Error(`Playlist has reached ${EMBED_LIMIT} tracks, so the embed may hide the newest one.`);
   }
 
-  const token = await getAccessToken();
-  const res = await fetch(
-    `https://api.spotify.com/v1/playlists/${PLAYLIST_ID}?market=US`,
-    { headers: { Authorization: `Bearer ${token}` } }
-  );
-  if (!res.ok) throw new Error(`Playlist request failed (${res.status}): ${await res.text()}`);
+  const track = tracks[tracks.length - 1];
+  const id = (/^spotify:track:(\w+)$/.exec(track.uri) || [])[1];
+  if (!id || !track.title) throw new Error(`Unexpected last entry: ${JSON.stringify(track)}`);
 
-  const data = await res.json();
-  // The track paging object is returned as `tracks` or `items` depending on the
-  // response shape; normalise to a flat array of entries.
-  const paging = data.tracks || data.items;
-  const entries = Array.isArray(paging) ? paging : (paging && paging.items) || [];
-
-  // Each entry's track lives under `track` (standard) or `item` (this app's shape).
-  const withTrack = entries
-    .map((e) => ({ added_at: e.added_at, track: e.track || e.item }))
-    .filter((e) => e.track && e.track.name);
-
-  if (!withTrack.length) {
-    console.log('Playlist has no readable tracks; leaving existing file untouched.');
-    return;
-  }
-
-  withTrack.sort((a, b) => new Date(b.added_at) - new Date(a.added_at));
-  const track = withTrack[0].track;
+  const url = `https://open.spotify.com/track/${id}`;
+  const oembed = JSON.parse(await get(`https://open.spotify.com/oembed?url=${encodeURIComponent(url)}`));
 
   const payload = {
-    name: track.name,
-    artist: (track.artists || []).map((a) => a.name).join(', '),
-    url: (track.external_urls && track.external_urls.spotify) || '',
-    image: pickImage(track.album && track.album.images),
+    name: track.title,
+    artist: (track.subtitle || '').replace(/\u00a0/g, ' '),
+    url,
+    image: oembed.thumbnail_url || '',
     updated: new Date().toISOString(),
   };
 

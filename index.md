@@ -562,7 +562,7 @@ Outside of research, I'm into [music](#what-am-i-listening-to), [cooking](https:
     }
 
     // Data is refreshed periodically by .github/workflows/nowplaying.yml,
-    // which writes assets/nowplaying.json from the Spotify API.
+    // which writes assets/nowplaying.json from the public Spotify playlist.
     fetch('assets/nowplaying.json?cb=' + Date.now())
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (d) {
